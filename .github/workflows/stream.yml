@@ -19,16 +19,11 @@ jobs:
 
       - name: Run FFmpeg Stream (with auto-restart)
         run: |
-          # Скрипт перезапускает ffmpeg при любом обрыве и работает, 
-          # пока не закончится время job (лимит GitHub Actions - 6 часов).
-
-          END_TIME=$(( $(date +%s) + 5*3600 + 45*60 ))  # запас перед лимитом в 6ч
+          END_TIME=$(( $(date +%s) + 5*3600 + 45*60 ))
 
           while [ $(date +%s) -lt $END_TIME ]; do
             echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) — запуск ffmpeg ==="
 
-            # Конструкция || true защищает от преждевременного выхода скрипта 
-            # из-за флага -e в GitHub Actions при ненулевом коде ffmpeg.
             ffmpeg -user_agent "VLC/3.0.16 LibVLC/3.0.16" \
               -rw_timeout 15000000 \
               -reconnect 1 -reconnect_streamed 1 -reconnect_at_eof 1 -reconnect_delay_max 5 \
@@ -45,5 +40,4 @@ jobs:
             sleep 5
           done
 
-          echo "Время job подходит к концу — выходим, чтобы job завершился штатно."
-Вот как мне это заставит т роботать 
+          echo "Время job подходит к концу — выходим."
