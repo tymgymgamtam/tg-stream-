@@ -1,4 +1,4 @@
-Name: Telegram Live Stream
+name: Telegram Live Stream
 
 on:
   workflow_dispatch:
