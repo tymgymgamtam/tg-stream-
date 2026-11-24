@@ -38,7 +38,7 @@ jobs:
               -map 0:v:0 -map 0:a:0 -c:v copy -bsf:v h264_mp4toannexb -flags +global_header \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -fps_mode passthrough -avoid_negative_ts make_zero -max_interleave_delta 0 -max_muxing_queue_size 4096 \
-              -f flv -flvflags no_duration_filesize "rtmps://dc4-1.rtmp.t.me/s/3917722162:H7EIvqi4u8ovSqzzr-31lg" || true
+              -f flv -flvflags no_duration_filesize "rtmps://dc4-1.rtmp.t.me/s/4462046772:lxSekoNvb9ly222yW_r4fw" || true
 
             EXIT_CODE=$?
             echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) — ffmpeg завершился с кодом $EXIT_CODE, пауза 5 сек перед перезапуском ==="
