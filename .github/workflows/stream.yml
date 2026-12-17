@@ -4,45 +4,66 @@ on:
   workflow_dispatch:
     inputs:
       channel_id:
-        description: 'Номер канала (ID)'
+        description: 'Введите ID канала'
         required: true
-        default: '79486'
+        default: '317036'
+        type: string
 
 jobs:
   stream:
-    runs-on: ubuntu-24.04-arm  # Единственное изменение здесь
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CHANNEL_ID: ${{ inputs.channel_id }}
+      STREAM_BASE: http://line.xtremehdplus.org/live/15549db7a7/12f9042098ce
+      RTMP_URL: rtmps://dc4-1.rtmp.t.me/s/4462046772:lxSekoNvb9ly222yW_r4fw
+
     steps:
       - name: Install FFmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
 
-      - name: Run FFmpeg Stream (with auto-restart)
+      - name: Mask secrets in logs
         run: |
-          # Скрипт перезапускает ffmpeg при любом обрыве и работает, 
-          # пока не закончится время job (лимит GitHub Actions - 6 часов).
+          echo "::add-mask::$RTMP_URL"
+          echo "::add-mask::$STREAM_BASE"
+          echo "::add-mask::15549db7a7"
+          echo "::add-mask::12f9042098ce"
+          echo "::add-mask::lxSekoNvb9ly222yW_r4fw"
 
-          END_TIME=$(( $(date +%s) + 5*3600 + 45*60 ))  # запас перед лимитом в 6ч
+      - name: Test IPTV stream
+        run: |
+          echo "::add-mask::$RTMP_URL"
+          echo "::add-mask::$STREAM_BASE"
+          ffmpeg -hide_banner -loglevel warning \
+            -rw_timeout 15000000 \
+            -i "$STREAM_BASE/$CHANNEL_ID.ts" \
+            -t 10 -map 0:v:0 -map 0:a:0? -f null -
+          echo "IPTV test successful."
 
-          while [ $(date +%s) -lt $END_TIME ]; do
-            echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) — запуск ffmpeg ==="
-
-            # Конструкция || true защищает от преждевременного выхода скрипта 
-            # из-за флага -e в GitHub Actions при ненулевом коде ffmpeg.
-            ffmpeg -user_agent "VLC/3.0.16 LibVLC/3.0.16" \
+      - name: Stream to Telegram
+        run: |
+          echo "::add-mask::$RTMP_URL"
+          echo "::add-mask::$STREAM_BASE"
+          set +e
+          echo "Starting Telegram live stream..."
+          while true; do
+            ffmpeg -nostdin -hide_banner \
+              -loglevel info -stats_period 10 \
+              -fflags +genpts+discardcorrupt \
               -rw_timeout 15000000 \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_at_eof 1 -reconnect_delay_max 5 \
-              -err_detect ignore_err -fflags +genpts+discardcorrupt -max_delay 5000000 \
-              -thread_queue_size 4096 -analyzeduration 5000000 -probesize 10000000 \
-              -i "http://line.xtremetv.pro/live/wyegep2ecg/kpptdkjqsd/${{ inputs.channel_id }}.ts" \
-              -map 0:v:0 -map 0:a:0 -c:v copy -bsf:v h264_mp4toannexb -flags +global_header \
+              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
+              -i "$STREAM_BASE/$CHANNEL_ID.ts" \
+              -map 0:v:0 -map 0:a:0? \
+              -vf "scale=-2:720,fps=30" \
+              -c:v libx264 -preset superfast \
+              -b:v 2500k -maxrate 2500k -bufsize 5000k \
+              -g 60 -keyint_min 60 -sc_threshold 0 \
+              -pix_fmt yuv420p \
               -c:a aac -b:a 128k -ar 44100 -ac 2 \
-              -fps_mode passthrough -avoid_negative_ts make_zero -max_interleave_delta 0 -max_muxing_queue_size 4096 \
-              -f flv -flvflags no_duration_filesize "rtmps://dc4-1.rtmp.t.me/s/4462046772:lxSekoNvb9ly222yW_r4fw" || true
+              -f flv "$RTMP_URL"
 
-            EXIT_CODE=$?
-            echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) — ffmpeg завершился с кодом $EXIT_CODE, пауза 5 сек перед перезапуском ==="
-            sleep 5
+            echo "FFmpeg stopped (code $?). Restarting in 10 seconds..."
+            sleep 10
           done
-
-          echo "Время job подходит к концу — выходим, чтобы job завершился штатно."
