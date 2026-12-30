@@ -9,61 +9,349 @@ on:
         default: '317036'
         type: string
 
+permissions: {}
+
+concurrency:
+  group: telegram-live
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   stream:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       CHANNEL_ID: ${{ inputs.channel_id }}
-      STREAM_BASE: http://line.xtremehdplus.org/live/15549db7a7/12f9042098ce
-      RTMP_URL: rtmps://dc4-1.rtmp.t.me/s/4462046772:lxSekoNvb9ly222yW_r4fw
 
     steps:
-      - name: Install FFmpeg
+      - name: 1. Инструменты
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-
-      - name: Mask secrets in logs
-        run: |
-          echo "::add-mask::$RTMP_URL"
-          echo "::add-mask::$STREAM_BASE"
-          echo "::add-mask::15549db7a7"
-          echo "::add-mask::12f9042098ce"
-          echo "::add-mask::lxSekoNvb9ly222yW_r4fw"
-
-      - name: Test IPTV stream
-        run: |
-          echo "::add-mask::$RTMP_URL"
-          echo "::add-mask::$STREAM_BASE"
-          ffmpeg -hide_banner -loglevel warning \
-            -rw_timeout 15000000 \
-            -i "$STREAM_BASE/$CHANNEL_ID.ts" \
-            -t 10 -map 0:v:0 -map 0:a:0? -f null -
-          echo "IPTV test successful."
-
-      - name: Stream to Telegram
-        run: |
-          echo "::add-mask::$RTMP_URL"
-          echo "::add-mask::$STREAM_BASE"
-          set +e
-          echo "Starting Telegram live stream..."
-          while true; do
-            ffmpeg -nostdin -hide_banner \
-              -loglevel info -stats_period 10 \
-              -fflags +genpts+discardcorrupt \
-              -rw_timeout 15000000 \
-              -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 \
-              -i "$STREAM_BASE/$CHANNEL_ID.ts" \
-              -map 0:v:0 -map 0:a:0? \
-              -vf "scale=-2:720,fps=30" \
-              -c:v libx264 -preset superfast \
-              -b:v 2500k -maxrate 2500k -bufsize 5000k \
-              -g 60 -keyint_min 60 -sc_threshold 0 \
-              -pix_fmt yuv420p \
-              -c:a aac -b:a 128k -ar 44100 -ac 2 \
-              -f flv "$RTMP_URL"
-
-            echo "FFmpeg stopped (code $?). Restarting in 10 seconds..."
-            sleep 10
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg; } ||
+              { echo "::error title=FFMPEG_INSTALL_FAILED::ERROR: FFMPEG_INSTALL_FAILED"; exit 1; }
+          fi
+          for tool in ffmpeg ffprobe curl openssl; do
+            command -v "$tool" >/dev/null ||
+              { echo "::error title=TOOL_MISSING::ERROR: TOOL_MISSING — $tool"; exit 1; }
           done
+          ffmpeg -version | head -n 1
+
+      - name: 2. Секреты и параметры
+        env:
+          IPTV_HOST: ${{ secrets.IPTV_HOST }}
+          IPTV_USER: ${{ secrets.IPTV_USER }}
+          IPTV_PASS: ${{ secrets.IPTV_PASS }}
+          RTMP_URL: ${{ secrets.TELEGRAM_RTMP_URL }}
+        run: |
+          bad=0
+          err() { echo "::error title=$1::ERROR: $1 — $2"; bad=1; }
+          [[ "$CHANNEL_ID" =~ ^[0-9]+$ ]] || err CHANNEL_ID_INVALID "ID канала должен состоять из цифр"
+          [[ -n "$IPTV_HOST" ]] || err SECRET_MISSING "IPTV_HOST"
+          [[ -n "$IPTV_USER" ]] || err SECRET_MISSING "IPTV_USER"
+          [[ -n "$IPTV_PASS" ]] || err SECRET_MISSING "IPTV_PASS"
+          [[ -n "$RTMP_URL" ]] || err SECRET_MISSING "TELEGRAM_RTMP_URL"
+          [[ -z "$IPTV_HOST" || "$IPTV_HOST" =~ ^[A-Za-z0-9._-]+(:[0-9]{1,5})?$ ]] ||
+            err IPTV_HOST_INVALID "нужно host или host:port, без http://, слешей и пробелов"
+          [[ ! "$IPTV_USER$IPTV_PASS" =~ [[:space:]/?#] ]] ||
+            err IPTV_CREDENTIALS_INVALID "в логине/пароле есть пробел, перенос строки, /, ? или #"
+          re='^rtmps://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[^[:space:]/]+/[^[:space:]]+$'
+          [[ -z "$RTMP_URL" || "$RTMP_URL" =~ $re ]] ||
+            err TELEGRAM_URL_INVALID "нужно rtmps://сервер[:порт]/путь/КЛЮЧ (адрес сервера и ключ одной строкой)"
+          (( bad == 0 )) || exit 1
+          echo "OK: все секреты заданы, формат корректен"
+
+      - name: 3. Сеть (IPTV и Telegram RTMPS)
+        env:
+          IPTV_HOST: ${{ secrets.IPTV_HOST }}
+          RTMP_URL: ${{ secrets.TELEGRAM_RTMP_URL }}
+        run: |
+          die() { echo "::error title=$1::ERROR: $1 — $2"; exit 1; }
+          split() { H=${1%%:*}; P=$2; [[ "$1" == *:* ]] && P=${1##*:}; echo "::add-mask::$H"; }
+          tcp() { timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$H" "$P" 2>/dev/null; }
+
+          split "$IPTV_HOST" 80
+          getent ahosts "$H" >/dev/null || die IPTV_DNS_FAILED "имя из IPTV_HOST не разрешается"
+          tcp || die IPTV_CONNECTION_FAILED "TCP-порт IPTV-сервера не отвечает (сервер, порт или блокировка IP GitHub)"
+          echo "OK: IPTV DNS + TCP"
+
+          rest=${RTMP_URL#rtmps://}
+          split "${rest%%/*}" 443
+          getent ahosts "$H" >/dev/null || die TELEGRAM_DNS_FAILED "имя RTMPS-сервера не разрешается"
+          tcp || die TELEGRAM_TCP_FAILED "RTMPS-порт не отвечает"
+          ok=0
+          for _ in 1 2 3; do
+            if timeout 15 openssl s_client -connect "$H:$P" -servername "$H" \
+                 -verify_hostname "$H" -verify_return_error </dev/null >/dev/null 2>&1; then
+              ok=1; break
+            fi
+            sleep 5
+          done
+          (( ok )) || die TELEGRAM_TLS_FAILED "TLS-рукопожатие или проверка сертификата не прошли"
+          echo "OK: Telegram DNS + TCP + TLS (ключ на этом этапе НЕ проверяется)"
+
+      - name: 4. Проверка канала и трансляция
+        env:
+          IPTV_HOST: ${{ secrets.IPTV_HOST }}
+          IPTV_USER: ${{ secrets.IPTV_USER }}
+          IPTV_PASS: ${{ secrets.IPTV_PASS }}
+          RTMP_URL: ${{ secrets.TELEGRAM_RTMP_URL }}
+          VIDEO_MODE: 'copy'   # copy = без перекодирования H.264; encode = всегда перекодировать
+          FPS: '25'            # действует только при перекодировании
+          REQUIRE_AUDIO: '1'   # 0 = разрешить канал без звука
+        run: |
+          set +e          # ошибки проверяются явно; -e оборвал бы цикл восстановления
+          set -u -o pipefail
+
+          SOURCE="http://${IPTV_HOST}/live/${IPTV_USER}/${IPTV_PASS}/${CHANNEL_ID}.ts"
+          KEY=${RTMP_URL##*/}
+          SECRET_LIST=("$SOURCE" "$RTMP_URL" "$KEY" "$IPTV_PASS" "$IPTV_USER" "$IPTV_HOST" "${IPTV_HOST%%:*}")
+          for s in "${SECRET_LIST[@]}"; do echo "::add-mask::$s"; done
+
+          MAX_RUNTIME=${MAX_RUNTIME:-20700}
+          STALL_LIMIT=${STALL_LIMIT:-60}
+          START_LIMIT=${START_LIMIT:-60}
+          MAX_FAILURES=${MAX_FAILURES:-10}
+          CA_FILE=${CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+
+          WORK=$(mktemp -d) || exit 1
+          PROGRESS=$WORK/progress
+          LOG=$WORK/ffmpeg.log      # только очищенный от секретов лог
+          SAMPLE=$WORK/sample.ts
+          PID="" LOGPID="" EXIT_CODE="" FAILURES=0 SAME=0 LAST_CODE="" HEALTHY=0 EVER_SENT=0
+
+          die()  { echo "::error title=$1::ERROR: $1 — $2"; exit 1; }
+          warn() { echo "::warning title=$1::ERROR: $1 — $2"; }
+          nap()  { sleep "$1" & wait $!; }   # так trap срабатывает сразу
+
+          redact() {
+            local line s n=0 url='(https?|rtmps?|tls|tcp)://[^][:space:]"'\'']+'
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              for s in "${SECRET_LIST[@]}"; do line=${line//"$s"/***}; done
+              while [[ "$line" =~ $url ]]; do line=${line//"${BASH_REMATCH[0]}"/<url>}; done
+              printf '%s\n' "$line" >> "$LOG"
+              (( ++n <= 300 )) && printf '  ffmpeg| %s\n' "$line"
+            done
+          }
+
+          stop_ffmpeg() {
+            [[ -n "$PID" ]] || return 0
+            kill -TERM "$PID" 2>/dev/null
+            for _ in {1..10}; do
+              kill -0 "$PID" 2>/dev/null || break
+              sleep 0.5
+            done
+            kill -KILL "$PID" 2>/dev/null
+            wait "$PID" 2>/dev/null
+            EXIT_CODE=$?
+            PID=""
+          }
+
+          on_signal() {
+            trap '' INT TERM
+            echo "::warning title=CANCELLED::Получен сигнал $1, останавливаю FFmpeg"
+            stop_ffmpeg
+            exit "$2"
+          }
+          trap 'on_signal SIGINT 130' INT
+          trap 'on_signal SIGTERM 143' TERM
+          trap 'stop_ffmpeg; rm -rf "$WORK"' EXIT
+
+          # fail КОД ЛИМИТ_ПОДРЯД ОПИСАНИЕ
+          fail() {
+            local code=$1 limit=$2 msg=$3 delay
+            HEALTHY=0
+            FAILURES=$((FAILURES + 1))
+            if [[ "$code" == "$LAST_CODE" ]]; then SAME=$((SAME + 1)); else SAME=1; LAST_CODE=$code; fi
+            warn "$code" "$msg"
+            (( SAME < limit )) || die "$code" "повторилось $SAME раз подряд, останавливаюсь. $msg"
+            (( FAILURES < MAX_FAILURES )) || die TOO_MANY_FAILURES "$FAILURES сбоев подряд, последний: $code"
+            delay=$((5 * 2 ** ((FAILURES > 5 ? 5 : FAILURES) - 1)))
+            (( delay > 60 )) && delay=60
+            echo "Повтор через ${delay} с (сбоев подряд: $FAILURES)"
+            nap "$delay"
+          }
+
+          field() { tr '|' '\n' <<< "$1" | awk -F= -v k="$2" '$1==k {print $2; exit}'; }
+
+          check_source() {
+            local http rc size info v a frames
+            rm -f "$SAMPLE"
+            echo "Проверка канала $CHANNEL_ID (образец до 12 с)..."
+            http=$(curl -sL -A 'Lavf/60.16.100' --connect-timeout 10 --max-time 12 \
+                        -o "$SAMPLE" -w '%{http_code}' "$SOURCE" 2>/dev/null)
+            rc=$?
+            size=$(stat -c %s "$SAMPLE" 2>/dev/null || echo 0)
+            echo "HTTP=$http curl=$rc получено байт=$size"
+
+            case "$http" in
+              401|403) fail IPTV_AUTH_REJECTED 3 "HTTP $http: логин/пароль, срок подписки, лимит подключений или блокировка IP"; return 1 ;;
+              404)     fail IPTV_CHANNEL_NOT_FOUND 3 "HTTP 404: нет такого канала (или неверный путь/учётные данные)"; return 1 ;;
+              429)     fail IPTV_RATE_LIMITED 6 "HTTP 429: слишком много запросов"; return 1 ;;
+              5??)     fail IPTV_SERVER_ERROR 10 "HTTP $http"; return 1 ;;
+              000)     case $rc in
+                         6)  fail IPTV_DNS_FAILED 6 "DNS"; ;;
+                         7)  fail IPTV_CONNECTION_FAILED 10 "соединение отклонено или недоступно"; ;;
+                         28) fail IPTV_CONNECTION_TIMEOUT 10 "нет ответа за отведённое время"; ;;
+                         *)  fail IPTV_NO_RESPONSE 10 "UNKNOWN, код curl $rc"; ;;
+                       esac
+                       return 1 ;;
+              2??)     ;;
+              *)       fail IPTV_HTTP_ERROR 6 "неожиданный HTTP $http (причина UNKNOWN)"; return 1 ;;
+            esac
+            (( size > 0 )) || { fail IPTV_EMPTY_RESPONSE 10 "HTTP $http без данных: канал отключён или занят лимит подключений"; return 1; }
+
+            info=$(timeout 30 ffprobe -v error -of compact=p=0 -show_entries \
+              stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels "$SAMPLE" 2>/dev/null)
+            v=$(grep 'codec_type=video' <<< "$info" | head -n 1)
+            a=$(grep 'codec_type=audio' <<< "$info" | head -n 1)
+            [[ -n "$v$a" ]] || { fail IPTV_NOT_MEDIA 4 "ответ не распознан как медиапоток (страница ошибки, плейлист или мусор)"; return 1; }
+            [[ -n "$v" ]] || { fail VIDEO_STREAM_MISSING 4 "в образце нет видео"; return 1; }
+
+            VCODEC=$(field "$v" codec_name)
+            echo "Видео: $VCODEC $(field "$v" width)x$(field "$v" height), FPS=$(field "$v" avg_frame_rate)"
+            [[ -n "$VCODEC" && "$VCODEC" != unknown ]] || { fail UNSUPPORTED_VIDEO_CODEC 3 "FFmpeg не определил видеокодек"; return 1; }
+
+            frames=$(timeout 60 ffmpeg -nostdin -v quiet -i "$SAMPLE" -map 0:v:0 -frames:v 25 \
+                       -f null -progress pipe:1 - | awk -F= '$1=="frame" {n=$2} END {print n+0}')
+            (( frames > 0 )) || { fail VIDEO_DECODE_FAILED 4 "кодек $VCODEC: не декодирован ни один кадр"; return 1; }
+            echo "OK: видео декодируется ($frames кадров)"
+
+            HAS_AUDIO=0
+            if [[ -n "$a" ]]; then
+              echo "Аудио: $(field "$a" codec_name), $(field "$a" sample_rate) Гц, каналов $(field "$a" channels)"
+              if timeout 60 ffmpeg -nostdin -v quiet -i "$SAMPLE" -map 0:a:0 -t 2 -f null -; then
+                HAS_AUDIO=1; echo "OK: аудио декодируется"
+              elif (( REQUIRE_AUDIO )); then
+                fail AUDIO_DECODE_FAILED 4 "звук не декодируется"; return 1
+              fi
+            elif (( REQUIRE_AUDIO )); then
+              fail AUDIO_STREAM_MISSING 4 "в образце нет звука (REQUIRE_AUDIO=0 разрешит без него)"; return 1
+            fi
+            rm -f "$SAMPLE"
+            return 0
+          }
+
+          prog() { grep "^$1=" "$PROGRESS" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' '; }
+          num()  { local x; x=$(prog "$1"); [[ "$x" =~ ^[0-9]+$ ]] && echo "$x" || echo 0; }
+          has()  { grep -qiE "$1" "$LOG"; }
+
+          classify() {
+            local out='(\[(tls|rtmps?|flv|out#0)[^]]*\].*(error|fail|broken|reset|refused|invalid))|av_interleaved_write_frame|Error writing trailer|Error muxing|Error opening output|Broken pipe'
+            local tail="код выхода $EXIT_CODE; детали в строках ffmpeg| выше"
+            if has 'Unrecognized option|Option .* not found|Unknown encoder|No such filter|Error (re)?initializing filter'; then
+              die FFMPEG_CONFIG_ERROR "неверные параметры FFmpeg, повторять бессмысленно; $tail"
+            elif has 'Error opening input'; then
+              fail IPTV_INPUT_OPEN_FAILED 10 "FFmpeg не открыл источник после успешной проверки (возможен лимит подключений); $tail"
+            elif has "$out" && ! has 'Output #0, flv'; then
+              fail TELEGRAM_RTMPS_CONNECTION_FAILED 6 "не открыт выход: неверный адрес/ключ, эфир не начат в Telegram или сетевой сбой (точно: UNKNOWN); $tail"
+            elif has "$out"; then
+              fail TELEGRAM_RTMPS_CONNECTION_LOST 8 "сбой записи в RTMPS: сервер закрыл соединение (ключ, эфир остановлен) или сеть (точно: UNKNOWN); $tail"
+            elif (( EXIT_CODE == 0 )); then
+              fail IPTV_STREAM_ENDED 10 "источник закончился или закрыл соединение; $tail"
+            else
+              fail FFMPEG_EXITED 8 "причина UNKNOWN (источник, сеть, память или FFmpeg); $tail"
+            fi
+          }
+
+          QUICK=0   # 1 = перезапуск без повторной проверки канала
+          while (( SECONDS < MAX_RUNTIME )); do
+            if (( ! QUICK )); then
+              VCODEC="" HAS_AUDIO=0
+              check_source || continue
+              nap 3   # даём IPTV освободить подключение после проверки
+            fi
+
+            AUDIO=(-an)
+            (( HAS_AUDIO )) && AUDIO=(-map 0:a:0 -c:a aac -b:a 128k -ar 44100 -ac 2)
+
+            if [[ "$VIDEO_MODE" == copy && "$VCODEC" == h264 ]]; then
+              VIDEO=(-c:v copy)
+              echo "Видео: копирую без перекодирования"
+            else
+              VIDEO=(-c:v libx264 -preset superfast -pix_fmt yuv420p
+                     -vf "scale=-2:720,fps=$FPS" -b:v 2500k -maxrate 2500k -bufsize 5000k
+                     -g $((FPS * 2)) -keyint_min $((FPS * 2)) -sc_threshold 0)
+              echo "Видео: перекодирую $VCODEC в H.264 720p, FPS=$FPS"
+            fi
+
+            : > "$PROGRESS"; : > "$LOG"
+            rm -f "$WORK/pipe"; mkfifo "$WORK/pipe" || die RUNNER_ERROR "mkfifo"
+            redact < "$WORK/pipe" &
+            LOGPID=$!
+
+            START=$SECONDS LAST_MOVE=$SECONDS LAST_REPORT=$SECONDS
+            LAST_FRAME=0 LAST_SIZE=0 REPORT_US=0 SENT=0 KILL_CODE="" EXIT_CODE=0
+
+            ffmpeg -nostdin -hide_banner -loglevel info -nostats -y \
+              -stats_period 5 -progress "$PROGRESS" \
+              -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 \
+              -reconnect_on_network_error 1 -reconnect_delay_max 5 \
+              -fflags +genpts+discardcorrupt -thread_queue_size 1024 \
+              -i "$SOURCE" \
+              -map 0:v:0 "${VIDEO[@]}" \
+              "${AUDIO[@]}" \
+              -max_interleave_delta 1000000 -flvflags no_duration_filesize \
+              -tls_verify 1 -ca_file "$CA_FILE" \
+              -f flv "$RTMP_URL" > "$WORK/pipe" 2>&1 &
+            PID=$!
+            echo "FFmpeg запущен, подключаюсь к RTMPS..."
+
+            while kill -0 "$PID" 2>/dev/null; do
+              nap 5
+              FRAME=$(num frame) SIZE=$(num total_size) US=$(num out_time_us)
+              # при копировании FFmpeg не пишет frame=, поэтому прогресс считаем по времени потока
+              [[ "${VIDEO[1]}" == copy ]] && FRAME=$US
+
+              if (( FRAME > LAST_FRAME && SIZE > LAST_SIZE )); then
+                LAST_FRAME=$FRAME LAST_SIZE=$SIZE LAST_MOVE=$SECONDS
+                if (( ! SENT )); then
+                  SENT=1 EVER_SENT=1 REPORT_US=$US LAST_REPORT=$SECONDS
+                  echo "::notice title=RTMPS_SENDING::Соединение открыто, FLV инициализирован, данные отправляются. Отображение в Telegram НЕ подтверждается — проверьте эфир глазами."
+                fi
+              fi
+
+              if (( SENT && SECONDS - LAST_REPORT >= 60 )); then
+                RATE=$(( (US - REPORT_US) / ((SECONDS - LAST_REPORT) * 10000) ))
+                echo "STATUS: эфир $((US / 1000000)) с, $((SIZE / 1048576)) МиБ, скорость ${RATE}% реального времени, дропы=$(num drop_frames)"
+                (( RATE >= 80 )) || warn STREAM_TOO_SLOW "${RATE}%: медленный источник, кодирование или отправка (точно: UNKNOWN)"
+                REPORT_US=$US LAST_REPORT=$SECONDS
+              fi
+
+              if (( SECONDS >= MAX_RUNTIME )); then
+                KILL_CODE=TIME_LIMIT
+              elif (( ! SENT && SECONDS - START > START_LIMIT )); then
+                KILL_CODE=FFMPEG_START_TIMEOUT
+              elif (( SENT && SECONDS - LAST_MOVE > STALL_LIMIT )); then
+                KILL_CODE=FFMPEG_STALLED
+              fi
+              [[ -z "$KILL_CODE" ]] || { stop_ffmpeg; break; }
+            done
+
+            if [[ -n "$PID" ]]; then
+              wait "$PID"; EXIT_CODE=$?; PID=""
+            fi
+            wait "$LOGPID" 2>/dev/null
+            RUNTIME=$((SECONDS - START))
+            echo "FFmpeg завершён: код $EXIT_CODE, работал ${RUNTIME} с"
+
+            if (( SENT && RUNTIME > 300 )); then FAILURES=0 SAME=0 LAST_CODE="" HEALTHY=1 QUICK=1; else HEALTHY=0 QUICK=0; fi
+
+            case "$KILL_CODE" in
+              TIME_LIMIT) (( SENT && SECONDS - LAST_MOVE <= STALL_LIMIT )) && HEALTHY=1; break ;;
+              FFMPEG_START_TIMEOUT)
+                if has 'Cannot read RTMP handshake|\[(tls|rtmps?) @.*(error|fail)'; then
+                  fail TELEGRAM_RTMPS_CONNECTION_FAILED 6 "RTMPS-соединение не установлено за ${START_LIMIT} с (причина UNKNOWN)"
+                else
+                  fail FFMPEG_START_TIMEOUT 6 "за ${START_LIMIT} с ничего не отправлено: источник или RTMPS (точно: UNKNOWN)"
+                fi ;;
+              FFMPEG_STALLED) fail FFMPEG_STALLED 8 "нет прогресса ${STALL_LIMIT} с: источник или RTMPS (точно: UNKNOWN)" ;;
+              *) classify ;;
+            esac
+          done
+
+          (( EVER_SENT )) || die NO_DATA_SENT "за всю сессию в RTMPS ничего не отправлено"
+          (( HEALTHY )) || die SESSION_ENDED_UNHEALTHY "лимит времени достигнут во время сбоя, последний: ${LAST_CODE:-UNKNOWN}"
+          echo "OK: лимит сессии достигнут, трансляция работала штатно"
